@@ -18,6 +18,7 @@ const mapSensorToReadingField = { "Sensor 1": "sensor1_raw", "Sensor 2": "sensor
 const SWITCH_STATE_CACHE_KEY = "cyberwatt.switchStates";
 const SWITCH_STATE_CACHE_TTL_MS = 5 * 60 * 1000;
 const ACTIVE_DEVICE_KEY = "cyberwatt.activeDeviceId";
+const REALTIME_WEBSOCKET_URL = process.env.NEXT_PUBLIC_REALTIME_WEBSOCKET_URL?.replace(/\/$/, "");
 
 function getTelemetryData(responseData) {
     if (responseData?.body) {
@@ -64,6 +65,18 @@ function toBoolean(value) {
     }
 
     return value === 1;
+}
+
+function getRealtimeSwitchStates(message) {
+    const relayStates = message?.relay_states || message?.item?.relay_states || message?.telemetry?.relay_states;
+
+    if (!Array.isArray(relayStates)) {
+        return {};
+    }
+
+    return Object.fromEntries(relayStates
+        .filter(relay => relay?.available !== false && relay?.relay !== undefined)
+        .map(relay => [`SW${relay.relay}`, toBoolean(relay.state)]));
 }
 
 function getChartLabel(timestamp, index) {
@@ -297,6 +310,95 @@ export default function Dashboard() {
             setSwitchStates({ SW1: false, SW2: false });
             toast.error(error?.response?.data?.message || error?.response?.data?.error || 'Unable to load dashboard data');
         });
+    }, [activeDeviceId]);
+
+    useEffect(() => {
+        if (!activeDeviceId || !REALTIME_WEBSOCKET_URL) {
+            return;
+        }
+
+        let stopped = false;
+        let socket = null;
+        let reconnectTimer = null;
+        let reconnectAttempt = 0;
+
+        const connect = async () => {
+            try {
+                const ticketResponse = await fetch('/api/realtime/ticket', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ device_id: activeDeviceId }),
+                    cache: 'no-store',
+                });
+
+                if (ticketResponse.status === 401) {
+                    window.location.replace('/api/auth/logout');
+                    return;
+                }
+                if (!ticketResponse.ok) {
+                    throw new Error('Unable to create a real-time connection ticket.');
+                }
+
+                const { ticket } = await ticketResponse.json();
+                if (stopped || !ticket) {
+                    return;
+                }
+
+                socket = new WebSocket(`${REALTIME_WEBSOCKET_URL}?ticket=${encodeURIComponent(ticket)}`);
+
+                socket.onopen = () => {
+                    reconnectAttempt = 0;
+                };
+                socket.onmessage = (event) => {
+                    try {
+                        const message = JSON.parse(event.data);
+                        if (message?.device_id && message.device_id !== activeDeviceId) {
+                            return;
+                        }
+
+                        const realtimeStates = getRealtimeSwitchStates(message);
+                        if (Object.keys(realtimeStates).length === 0) {
+                            return;
+                        }
+
+                        Object.entries(realtimeStates).forEach(([switchName, state]) => {
+                            cacheSwitchState(switchName, state, activeDeviceId);
+                        });
+                        setSwitchStates(previousStates => ({ ...(previousStates || {}), ...realtimeStates }));
+                    } catch {
+                        // Ignore messages that do not contain JSON relay-state updates.
+                    }
+                };
+                socket.onclose = () => {
+                    if (stopped) {
+                        return;
+                    }
+
+                    const retryDelay = Math.min(1000 * (2 ** reconnectAttempt), 30000);
+                    reconnectAttempt += 1;
+                    reconnectTimer = window.setTimeout(connect, retryDelay);
+                };
+                socket.onerror = () => {
+                    socket?.close();
+                };
+            } catch {
+                if (!stopped) {
+                    const retryDelay = Math.min(1000 * (2 ** reconnectAttempt), 30000);
+                    reconnectAttempt += 1;
+                    reconnectTimer = window.setTimeout(connect, retryDelay);
+                }
+            }
+        };
+
+        connect();
+
+        return () => {
+            stopped = true;
+            if (reconnectTimer) {
+                window.clearTimeout(reconnectTimer);
+            }
+            socket?.close();
+        };
     }, [activeDeviceId]);
 
     const switchControls = switchStates ? Object.keys(switchStates) : Object.keys(mapSwitchToRelay);
